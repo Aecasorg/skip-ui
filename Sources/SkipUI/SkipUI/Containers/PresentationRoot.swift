@@ -60,7 +60,9 @@ import androidx.compose.ui.platform.LocalLayoutDirection
                 .onGloballyPositioned { coordinates in
                     presentationLayout.coordinates = coordinates
                     let bounds = coordinates.boundsInWindow()
-                    if bounds != Rect.Zero {
+                    // Guard against sub-pixel jitter: the presented content below is gated on
+                    // this state, so unfiltered writes can recompose in a loop while idle
+                    if bounds != Rect.Zero && !bounds.isApproximatelyEqual(to: presentationBounds.value) {
                         presentationBounds.value = bounds
                     }
                 }
