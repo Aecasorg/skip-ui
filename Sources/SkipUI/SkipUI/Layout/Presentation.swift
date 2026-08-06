@@ -92,9 +92,6 @@ private let AlertDialogMaxWidth: Dp = 560.dp
 
 // SKIP INSERT: @OptIn(ExperimentalMaterial3Api::class)
 @Composable func SheetPresentation(isPresented: Binding<Bool>, isFullScreen: Bool, context: ComposeContext, content: () -> any View, onDismiss: (() -> Void)?) {
-    let interactiveDismissDisabledPreference = rememberSaveableState(stateSaver: context.stateSaver) { Preference<Bool>(key: InteractiveDismissDisabledPreferenceKey.self) }
-    let interactiveDismissDisabledCollector = PreferenceCollector<Bool>(key: InteractiveDismissDisabledPreferenceKey.self, state: interactiveDismissDisabledPreference)
-
     let sheetState = rememberModalBottomSheetState(skipPartiallyExpanded: true)
     let isPresentedValue = isPresented.get()
     let presentingKeyboardController = LocalSoftwareKeyboardController.current
@@ -123,9 +120,14 @@ private let AlertDialogMaxWidth: Dp = 560.dp
         // Inspect back dismissal and background modifiers before creating the dialog. RenderSheetContent
         // evaluates the builder again because SheetPresentation rebuilds these renderables when its own
         // state changes, even when the content closure stays the same.
+        // They also carry the statically-applied presentation preferences (see `harvestPreference`).
         let contentRenderables = ComposeBuilder.from(content).Evaluate(context: context, options: EvaluateOptions(isKeepNonModified: true).value)
         // Content reads `isPresented` through this state, so it flips to false while the sheet animates out
         let isPresentedState = rememberUpdatedState(isPresentedValue)
+        // Seed from the harvested static preference so the first composition already gates
+        // gestures correctly; dynamic updates keep flowing through the collector
+        let interactiveDismissDisabledPreference = rememberSaveableState(stateSaver: context.stateSaver) { Preference<Bool>(key: InteractiveDismissDisabledPreferenceKey.self, initialValue: harvestPreference(key: InteractiveDismissDisabledPreferenceKey.self, on: contentRenderables) as? Bool) }
+        let interactiveDismissDisabledCollector = PreferenceCollector<Bool>(key: InteractiveDismissDisabledPreferenceKey.self, state: interactiveDismissDisabledPreference)
         let topInset = remember { mutableStateOf(0.dp) }
         // Preferences such as the detent are contributed by the presented content in a SideEffect, and the
         // content is only rendered once the presentation has been laid out. Until then the detent falls
@@ -140,24 +142,32 @@ private let AlertDialogMaxWidth: Dp = 560.dp
         let handlePadding = isFullScreen ? 0.dp : 10.dp
         let handlePaddingPx = with(LocalDensity.current) { handlePadding.toPx() }
         let sheetMaxWidth = isFullScreen ? Dp.Unspecified : BottomSheetDefaults.SheetMaxWidth
-        let shape = GenericShape { size, _ in
-            // The modal content resolves window insets later in composition. Read here,
-            // when constructing the outline, so clipping and content use the same inset.
-            let topInsetPx = with(density) { topInset.value.toPx() }
-            let y = topInsetPx - handleHeightPx - handlePaddingPx
-            addRect(Rect(offset = Offset(x: Float(0.0), y: y), size: Size(width: size.width, height: size.height - y)))
+        // Remember the shape keyed on its inputs: a fresh (unequal) instance per pass is an
+        // unstable ModalBottomSheet argument that forces the sheet machinery to recompose on
+        // every presenter recomposition
+        let shape = remember(density, handleHeightPx, handlePaddingPx) {
+            GenericShape { size, _ in
+                // The modal content resolves window insets later in composition. Read here,
+                // when constructing the outline, so clipping and content use the same inset.
+                let topInsetPx = with(density) { topInset.value.toPx() }
+                let y = topInsetPx - handleHeightPx - handlePaddingPx
+                addRect(Rect(offset = Offset(x: Float(0.0), y: y), size: Size(width: size.width, height: size.height - y)))
+            }
         }
         let interactiveDismissDisabled = isFullScreen || interactiveDismissDisabledPreference.value.reduced
         // Implementing backDismissDisabled as a preference doesn't work because preferences require an extra composition
         // and only the first composition of `ModalBottomSheetProperties` is taken into account. So we require the
-        // modifier directly on the content view
-        let backDismissDisabled = isBackDismissDisabled(on: contentRenderables)
+        // modifier directly on the content view. Harvested once per presentation for the same
+        // reason: later values are ignored anyway, and a per-pass recomputation destabilizes
+        // the ModalBottomSheet arguments
+        let backDismissDisabled = remember { isBackDismissDisabled(on: contentRenderables) }
         let presentationColor = contentRenderables.firstNotNullOfOrNull { renderable in
             renderable.forEachModifier { ($0 as? PresentationBackgroundColorModifier)?.color }
         }
-        let onDismissRequest = {
-            isPresented.set(false)
-        }
+        // Stable dismiss callback: a fresh closure per pass is an unstable ModalBottomSheet
+        // argument (see `shape` above)
+        let currentIsPresented = rememberUpdatedState(isPresented)
+        let onDismissRequest: () -> Void = remember { { currentIsPresented.value.set(false) } }
         let usesLightSystemBars = MaterialTheme.colorScheme.background.luminance() >= 0.5
         let properties = ModalBottomSheetProperties(
             isAppearanceLightStatusBars: usesLightSystemBars,
@@ -174,10 +184,15 @@ private let AlertDialogMaxWidth: Dp = 560.dp
                 let sheetDepth = EnvironmentValues.shared._sheetDepth
                 var systemBarEdges: Edge.Set = isFullScreen ? .all : [.top, .bottom]
 
-                let detentPreferences = rememberSaveableState(stateSaver: context.stateSaver) { Preference<PresentationDetentPreferences>(key: PresentationDetentPreferenceKey.self) }
+                // Seed both preference states from the statically-applied modifiers harvested off
+                // the evaluated content, so the sheet's FIRST composition uses the final detent
+                // geometry and drag-indicator visibility instead of defaults that settle (with a
+                // visible jump) one composition later. Dynamic preference updates still flow
+                // through the collectors exactly as before
+                let detentPreferences = rememberSaveableState(stateSaver: context.stateSaver) { Preference<PresentationDetentPreferences>(key: PresentationDetentPreferenceKey.self, initialValue: harvestPreference(key: PresentationDetentPreferences.self, on: contentRenderables) as? PresentationDetentPreferences) }
                 let detentPreferencesCollector = PreferenceCollector<PresentationDetentPreferences>(key: PresentationDetentPreferences.self, state: detentPreferences)
                 let reducedDetentPreferences = detentPreferences.value.reduced
-                let dragIndicatorPreferences = rememberSaveableState(stateSaver: context.stateSaver) { Preference<PresentationDragIndicatorPreferences>(key: PresentationDragIndicatorPreferenceKey.self) }
+                let dragIndicatorPreferences = rememberSaveableState(stateSaver: context.stateSaver) { Preference<PresentationDragIndicatorPreferences>(key: PresentationDragIndicatorPreferenceKey.self, initialValue: harvestPreference(key: PresentationDragIndicatorPreferences.self, on: contentRenderables) as? PresentationDragIndicatorPreferences) }
                 let dragIndicatorPreferencesCollector = PreferenceCollector<PresentationDragIndicatorPreferences>(key: PresentationDragIndicatorPreferences.self, state: dragIndicatorPreferences)
                 let reducedDragIndicatorVisibility = dragIndicatorPreferences.value.reduced.visibility
 
@@ -307,6 +322,31 @@ func isBackDismissDisabled(on renderables: kotlin.collections.List<Renderable>) 
         }
     }
     return false
+}
+
+/// One-shot harvest of a statically-applied `preference(key:value:)` value from evaluated
+/// renderables, mirroring `isBackDismissDisabled`.
+///
+/// Used to seed presentation preference state so that the presentation's first composition
+/// uses final values (detent geometry, drag indicator, interactive dismiss) instead of
+/// defaults that only settle after the collected preferences propagate a composition later.
+/// Only sees preferences applied to the presented content's own modifier chain — values
+/// applied deeper in the tree still arrive through the collector as before. Returns the
+/// first match, matching the collector's outermost-wins reduction for these keys.
+func harvestPreference(key: Any, on renderables: kotlin.collections.List<Renderable>) -> Any? {
+    for renderable in renderables {
+        let value = renderable.forEachModifier(perform: { modifier in
+            if let preferenceModifier = modifier as? PreferenceModifier, preferenceModifier.key == key {
+                return preferenceModifier.value
+            } else {
+                return nil
+            }
+        })
+        if value != nil {
+            return value
+        }
+    }
+    return nil
 }
 
 final class DisableScrollToDismissConnection : NestedScrollConnection {
