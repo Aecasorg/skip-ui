@@ -18,6 +18,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -60,10 +61,19 @@ import androidx.compose.ui.platform.LocalLayoutDirection
                 .onGloballyPositioned { coordinates in
                     presentationLayout.coordinates = coordinates
                     let bounds = coordinates.boundsInWindow()
-                    // Guard against sub-pixel jitter: the presented content below is gated on
-                    // this state, so unfiltered writes can recompose in a loop while idle
-                    if bounds != Rect.Zero && !bounds.isApproximatelyEqual(to: presentationBounds.value) {
-                        presentationBounds.value = bounds
+                    if bounds != Rect.Zero {
+                        // Guard against sub-pixel jitter: the presented content below is gated on
+                        // this state, so unfiltered writes can recompose in a loop while idle
+                        if !bounds.isApproximatelyEqual(to: presentationBounds.value) {
+                            presentationBounds.value = bounds
+                        }
+                    } else if presentationBounds.value == Rect.Zero && coordinates.size.width > 0 && coordinates.size.height > 0 {
+                        // `boundsInWindow()` is clipped to the window, so it is Zero while this root sits
+                        // outside it, which is where a sheet sits before it slides in. The content below
+                        // would then never compose, leaving a blank sheet after a fast dismiss and
+                        // re-present. Seed from the unclipped position until a clipped one arrives.
+                        let topLeft = coordinates.localToWindow(Offset.Zero)
+                        presentationBounds.value = Rect(left: topLeft.x, top: topLeft.y, right: topLeft.x + Float(coordinates.size.width), bottom: topLeft.y + Float(coordinates.size.height))
                     }
                 }
             Box(modifier: rootModifier) {
